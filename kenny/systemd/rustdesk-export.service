@@ -1,0 +1,12 @@
+[Unit]
+Description=RustDesk daily report (kenny/export_logs.py)
+Documentation=file:///opt/rustdesk-docker/kenny/README.md
+# The script needs to read the server logs: the docker socket, the log files or the journal.
+# User=root
+Environment=RDWEB_CONFIG=/opt/rustdesk-docker/kenny/config.ini
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/rustdesk-docker/kenny/export_logs.py
+# A large log takes a while the first time; afterwards only the merge is redone.
+TimeoutStartSec=900

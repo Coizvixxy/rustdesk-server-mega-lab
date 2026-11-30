@@ -10,9 +10,15 @@ services:
     ports:
       - 21115:21115
       - 21116:21116
-      - 21116:21116/udp
+      # Only the browser client needs the websocket ports (21118 here, 21119 on hbbr),
+      # and only through a reverse proxy that sets X-Real-IP: see
+      # docs/environment-variables.md#port-reference.
       - 21118:21118
     image: rustdesk/rustdesk-server:latest
+    # TCP_ONLY=Y is the default; it is spelled out here because clients then need
+    # disable-udp=Y, see docs/environment-variables.md#tcp-only.
+    environment:
+      - TCP_ONLY=Y
     command: hbbs -r rustdesk.example.com:21117
     volumes:
       - ./data:/root

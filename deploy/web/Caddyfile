@@ -1,0 +1,40 @@
+# RustDesk Mega: hosts the browser client and proxies its two websocket paths.
+#
+#   /ws/id     -> hbbs on its websocket port (21118)
+#   /ws/relay  -> hbbr on its websocket port (21119)
+#
+# A browser client that is given "rd.example.com" as its ID server connects to
+# wss://rd.example.com/ws/id and wss://rd.example.com/ws/relay, which is what this serves.
+#
+# hbbs and hbbr take X-Real-IP at face value, so nothing but this proxy may reach those
+# two ports: do not publish 21118/21119 (deploy/docker-compose.yml does not), and the
+# header is set here, from the address the request really came from.
+#
+# DOMAIN is the name the page is reached by (deploy/docker-compose.yml sets it from .env);
+# UPSTREAM is the server container, WEB_ROOT the directory holding the browser client. For a public name Caddy obtains a certificate by
+# itself. For a name that only resolves inside your network, add `tls internal` to the
+# site block. For plain http make the address ":80" instead (DOMAIN=:80).
+
+{$DOMAIN} {
+	root * {$WEB_ROOT:/srv/web}
+
+	# handle blocks are mutually exclusive and tried in order, so the websocket paths are
+	# taken before the catch-all below can rewrite them (try_files on its own would run
+	# first and turn /ws/id into /index.html).
+	handle /ws/id* {
+		reverse_proxy {$UPSTREAM:server}:21118 {
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	handle /ws/relay* {
+		reverse_proxy {$UPSTREAM:server}:21119 {
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	handle {
+		try_files {path} /index.html
+		file_server
+	}
+}

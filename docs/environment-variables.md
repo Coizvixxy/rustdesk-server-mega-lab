@@ -40,16 +40,18 @@ in the inherited process environment.
 |---|---|---|---|
 | `KEY` | `-k`, `--key` | `-` | Public key clients must use, a base64 secret key, or `-` / `_` to load or generate a key pair (`id_ed25519`, `id_ed25519.pub`). `-` and `_` have the same behavior, so explicitly passing `-k _` to `hbbs` is unnecessary. An explicitly empty value disables key validation; see [Keys](#keys-and-encryption). |
 | `BIND` | `-b`, `--bind` | all interfaces | **Available since 1.1.17.** Local IPv4 or IPv6 address on which all `hbbs` TCP, UDP, and WebSocket listeners bind. This does not change the addresses advertised to clients. Supported by `--config`, `.env`, and the inherited environment. |
-| `PORT` | `-p`, `--port` | `21116` | Main TCP/UDP listening port. `hbbs` also binds `PORT-1` (NAT type test) and `PORT+2` (WebSocket). |
+| `PORT` | `-p`, `--port` | `21116` | Main TCP listening port (UDP too, unless `TCP_ONLY`). `hbbs` also binds `PORT-1` (NAT type test) and `PORT+2` (WebSocket). |
 | `RELAY-SERVERS` | `-r`, `--relay-servers` | *(empty)* | Optional relay server override handed to clients, as comma-separated `host` or `host:port` values. Leave empty when `hbbr` uses the same address as `hbbs` and the standard port `21117`; clients derive it automatically. Set this only when the relay uses a different IP/hostname or a non-standard port. |
-| `RMEM` | `-M`, `--rmem` | `0` (system default) | UDP receive‑buffer size in bytes. Raise the OS limit first: `sudo sysctl -w net.core.rmem_max=52428800`. |
+| `RMEM` | `-M`, `--rmem` | `0` (system default) | UDP receive‑buffer size in bytes, for the UDP socket that `TCP_ONLY=N` opens. Raise the OS limit first: `sudo sysctl -w net.core.rmem_max=52428800`. |
+| `TCP_ONLY` 🅴 | *(none)* | `Y` | `Y` opens no UDP socket at all: clients register, keep alive and receive rendezvous messages over TCP or WebSocket, and the relay is forced unless `ALWAYS_USE_RELAY=N`. Only an explicit false value (`N`, `NO`, `OFF`, `0`, `FALSE`) brings UDP back. See [TCP only](#tcp-only). |
 | *(config file)* | `-c`, `--config` | *(none)* | Path to an extra INI config file (see precedence above). |
-| `TEST_HBBS` 🅴 | *(none)* | *(auto)* | UDP self‑test target checked at start‑up. Set to `no` to skip the check (useful behind some NATs/proxies), or to an explicit `host:port`. |
-| `ALWAYS_USE_RELAY` 🅴 | *(none)* | `N` | `Y` forces every session through a relay (disables direct/hole‑punched connections). At runtime, send `always-use-relay Y` or `always-use-relay N` to the `hbbs` [loopback console](#runtime-console). |
+| `TEST_HBBS` 🅴 | *(none)* | *(auto)* | UDP self‑test target checked at start‑up. Set to `no` to skip the check (useful behind some NATs/proxies), or to an explicit `host:port`. It is not run at all under `TCP_ONLY`, which has no UDP socket to test. |
+| `ALWAYS_USE_RELAY` 🅴 | *(none)* | `N` (`Y` under `TCP_ONLY`) | `Y` forces every session through a relay (disables direct/hole‑punched connections). With `TCP_ONLY` it defaults to `Y`, and two peers on one network are relayed as well; set `N` to let them connect directly over TCP. At runtime, send `always-use-relay Y` or `always-use-relay N` to the `hbbs` [loopback console](#runtime-console). |
 | `DB_URL` 🅴 | *(none)* | `./db_v2.sqlite3` | Path/URL of the SQLite database file. See [Database](#database). |
 | `MAX_DATABASE_CONNECTIONS` 🅴 | *(none)* | `1` | Size of the SQLite connection pool. |
 | `MAX_PUNCH_REQUESTS` 🅴 | *(none)* | `100000` | Number of punch-request records kept in memory for the `punch-requests` [console](#runtime-console) command; the oldest is dropped when full. `0` disables recording. |
 | `MAX_MESSAGE_KB` 🅴 | *(none)* | `64` | Largest message, in KiB, that `hbbs` accepts on its TCP and WebSocket listeners; a connection that sends a bigger one is dropped. Capped at `65536`. The default fits an online-status query for about 5000 standard 9–10 digit IDs, fewer with long custom IDs; a client whose query is too big shows no online status. |
+| `TRUSTED_PROXIES` 🅴 | *(none)* | `127.0.0.0/8, ::1` | Reverse proxies whose `X-Real-IP` / `X-Forwarded-For` is believed on the WebSocket port, as addresses or CIDRs separated by commas; `*` for any address. Applies to `hbbs` and `hbbr`. See [WebSocket and reverse proxies](#websocket-and-reverse-proxies). |
 
 🅴 = set through the inherited process environment.
 
@@ -117,7 +119,58 @@ printf 'h' | nc 127.0.0.1 21117
 
 Use the corresponding configured ports if you changed `PORT`.
 
+Two commands report what the server is doing, for monitoring tools; both are safe to
+call as often as needed:
+
+| Server | Command | Reply |
+|---|---|---|
+| `hbbs` | `peers` (`p`), optionally `peers <first> <number>` | A line with the number of registered peers that have a live TCP or WebSocket connection, then up to 100 of them (in peer id order): `id ip transport seconds_since_heard seconds_connected`. |
+| `hbbs` | `status` (`st`) | `key=value` lines: `edition`, `version`, `udp_enabled`, `always_use_relay`, `key_enforced`, `serial`, `online_peers`, `tcp_peers`, `ws_peers`, `connections`, `relay_servers`, `uptime_secs`. |
+| `hbbr` | `status` (`st`) | `key=value` lines: `edition`, `version`, `key_enforced`, `active_sessions`, `waiting_legs`, `total_bandwidth_mbps`, `single_bandwidth_mbps`, `limit_speed_mbps`, `downgrade_threshold`, `blacklist`, `blocklist`, `uptime_secs`. |
+
+```bash
+printf 'peers' | nc -q1 127.0.0.1 21115
+printf 'status' | nc -q1 127.0.0.1 21117
+```
+
 ---
+
+## TCP only
+
+With `TCP_ONLY=Y` (the default) neither server touches UDP, so port 21116 only needs
+to be open for TCP. Clients then cannot register the way they do over UDP; each one keeps
+a TCP (or WebSocket) connection to `hbbs` open instead, registers on it, and answers an
+empty heartbeat frame that `hbbs` sends every 15 seconds. A peer is online exactly while
+that connection is up, and what the server has to say to it is written on the connection.
+
+For that the client has to be told not to use UDP, with `disable-udp=Y` in its advanced
+settings (`allow-always-relay=Y` is advisable as well; the server relays anyway):
+
+```
+disable-udp=Y
+```
+
+A client without it keeps sending UDP heartbeats that nothing answers, and shows *Not
+ready*. Clients from 1.2.7 on understand the option. The browser client always uses
+WebSocket and needs nothing extra.
+
+Clients that still use UDP can be mixed in by setting `TCP_ONLY=N`; everything above then
+only applies to the clients that connect over TCP or WebSocket.
+
+## WebSocket and reverse proxies
+
+A browser client (or a desktop client with `allow-websocket=Y`) that is given a name as its
+ID server connects to `wss://that-name/ws/id` and `wss://that-name/ws/relay`, so a reverse
+proxy in front of the server sends `/ws/id` to hbbs on 21118 and `/ws/relay` to hbbr on
+21119, and names the real client in `X-Real-IP`. `deploy/web/Caddyfile` does this.
+
+The servers take that header at the word of the addresses in `TRUSTED_PROXIES` only
+(`127.0.0.0/8, ::1` unless set): from anyone else it is ignored and the connection counts
+for where it came from. With the default, the proxy has to run on the server itself, which
+is how the offline installer sets things up; for a proxy on another machine list it
+(`TRUSTED_PROXIES=10.9.0.0/16`). `*` restores the behaviour of earlier versions, where the
+header was believed whoever sent it, which let a client that reaches the WebSocket port
+directly forge its address.
 
 ## Database
 
@@ -230,10 +283,10 @@ services:
     ports:
       - "21115:21115"
       - "21116:21116"
-      - "21116:21116/udp"
       - "21117:21117"
-      - "21118:21118"
-      - "21119:21119"
+      # only for the browser client, and only through a reverse proxy that sets X-Real-IP
+      # - "21118:21118"
+      # - "21119:21119"
     volumes: ["./data:/data"]
     restart: unless-stopped
 ```
@@ -254,10 +307,12 @@ ExecStart=/usr/bin/hbbs
 | Port | Proto | Server | Purpose |
 |---|---|---|---|
 | 21115 | TCP | hbbs | NAT type test (`PORT-1`) |
-| 21116 | TCP + UDP | hbbs | ID registration / rendezvous / hole punching (`PORT`) |
+| 21116 | TCP (+ UDP with `TCP_ONLY=N`) | hbbs | ID registration / rendezvous (`PORT`) |
 | 21117 | TCP | hbbr | Relay (`hbbr PORT`) |
 | 21118 | TCP | hbbs | WebSocket rendezvous (`PORT+2`) |
 | 21119 | TCP | hbbr | WebSocket relay (`hbbr PORT+2`) |
 
 Ports 21118/21119 are only needed for the web client; you can omit them
-otherwise.
+otherwise. On these two ports `hbbs` and `hbbr` take a client for the address named in
+the `X-Real-IP` / `X-Forwarded-For` header, but only when the connection comes from a
+`TRUSTED_PROXIES` address (by default the server itself).

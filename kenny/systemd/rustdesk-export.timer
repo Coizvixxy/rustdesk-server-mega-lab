@@ -1,0 +1,12 @@
+[Unit]
+Description=Write yesterday's RustDesk report (kenny/export_logs.py)
+
+[Timer]
+# Shortly after midnight, so that yesterday is complete.
+OnCalendar=*-*-* 00:05:00
+# After the machine was off: run once at boot, and write every day that was missed.
+Persistent=true
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

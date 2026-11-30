@@ -1,0 +1,16 @@
+[Unit]
+Description=RustDesk dashboard (kenny/rdweb.py)
+After=network-online.target docker.service
+Wants=network-online.target
+Documentation=file:///opt/rustdesk-docker/kenny/README.md
+
+[Service]
+Environment=RDWEB_CONFIG=/opt/rustdesk-docker/kenny/config.ini
+ExecStart=/usr/bin/python3 /opt/rustdesk-docker/kenny/rdweb.py
+Restart=on-failure
+RestartSec=5
+# The same access to the logs as export_logs.py needs, plus the loopback consoles.
+# User=root
+
+[Install]
+WantedBy=multi-user.target

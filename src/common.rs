@@ -1,8 +1,9 @@
 use clap::App;
 use hbb_common::{
-    allow_err, anyhow::{Context, Result}, get_version_number, log, tokio, ResultType
+    allow_err, anyhow::{Context, Result}, get_version_number, log, tokio, try_into_v4, ResultType
 };
 use ini::Ini;
+use ipnetwork::{IpNetwork, Ipv4Network, Ipv6Network};
 use sodiumoxide::crypto::sign;
 use std::{
     fs,
@@ -10,6 +11,7 @@ use std::{
     io::Read,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
+    str::FromStr,
     time::{Instant, SystemTime},
 };
 
@@ -22,6 +24,81 @@ pub fn parse_bind_address(value: &str) -> Result<Option<IpAddr>> {
             .parse()
             .with_context(|| format!("Invalid bind address: {value}"))
             .map(Some)
+    }
+}
+
+/// Reported by the loopback consoles, to tell these builds from the upstream ones.
+pub const EDITION: &str = "mega";
+
+/// `TCP_ONLY` (default `Y`): no UDP socket is opened at all and clients register, keep alive
+/// and receive rendezvous messages over TCP or WebSocket. Only an explicit false value
+/// (`N`, `NO`, `OFF`, `0`, `FALSE`) brings UDP back.
+#[allow(dead_code)]
+pub fn tcp_only() -> bool {
+    !matches!(
+        get_arg_or("TCP_ONLY", "Y".to_owned()).trim().to_ascii_lowercase().as_str(),
+        "n" | "no" | "off" | "0" | "false"
+    )
+}
+
+/// The reverse proxies whose `X-Real-IP` / `X-Forwarded-For` is believed on the WebSocket
+/// ports: `TRUSTED_PROXIES`, addresses or CIDRs separated by commas, `*` for any address.
+/// Without the setting only the server itself is, which covers a proxy on the same machine.
+pub fn trusted_proxies() -> Vec<IpNetwork> {
+    parse_trusted_proxies(&get_arg_or("TRUSTED_PROXIES", "".to_owned()))
+}
+
+pub(crate) fn parse_trusted_proxies(list: &str) -> Vec<IpNetwork> {
+    let mut out = Vec::new();
+    for item in list.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+        let candidates: &[&str] = if item == "*" { &["0.0.0.0/0", "::/0"] } else { &[item] };
+        for text in candidates {
+            if let Ok(net) = IpNetwork::from_str(text) {
+                out.push(net);
+                continue;
+            }
+            // a bare address means that one address
+            let host = match text.parse::<IpAddr>() {
+                Ok(IpAddr::V4(ip)) => Ipv4Network::new(ip, 32).map(IpNetwork::V4).ok(),
+                Ok(IpAddr::V6(ip)) => Ipv6Network::new(ip, 128).map(IpNetwork::V6).ok(),
+                Err(_) => None,
+            };
+            match host {
+                Some(net) => out.push(net),
+                None => log::warn!("Ignored TRUSTED_PROXIES entry {item:?}: not an address or CIDR"),
+            }
+        }
+    }
+    // nothing usable: the server itself only, which is what a proxy on the same machine needs
+    if out.is_empty() {
+        for text in ["127.0.0.0/8", "::1/128"] {
+            if let Ok(net) = IpNetwork::from_str(text) {
+                out.push(net);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn is_trusted_proxy(trusted: &[IpNetwork], ip: IpAddr) -> bool {
+    trusted.iter().any(|net| net.contains(ip))
+}
+
+/// The address a WebSocket client is taken for: the one a trusted reverse proxy names in
+/// `X-Real-IP` or `X-Forwarded-For`, otherwise the address the connection came from.
+pub(crate) fn websocket_client_addr(
+    peer: SocketAddr,
+    x_real_ip: Option<&str>,
+    x_forwarded_for: Option<&str>,
+    trusted: &[IpNetwork],
+) -> SocketAddr {
+    let forwarded = x_real_ip
+        .or(x_forwarded_for)
+        .and_then(|value| value.split(',').next())
+        .and_then(|value| value.trim().parse::<IpAddr>().ok());
+    match forwarded {
+        Some(ip) if is_trusted_proxy(trusted, try_into_v4(peer).ip()) => SocketAddr::new(ip, peer.port()),
+        _ => peer,
     }
 }
 
@@ -484,6 +561,63 @@ mod tests {
         assert_eq!(get_arg("rustdesk_config_alias_test"), "higher-priority");
         std::env::remove_var("RUSTDESK-CONFIG-ALIAS-TEST");
         std::env::remove_var("RUSTDESK_CONFIG_ALIAS_TEST");
+    }
+
+    #[test]
+    fn udp_is_off_unless_tcp_only_is_turned_off() {
+        for value in ["", "Y", "y", "yes", "1", "true", "anything-else"] {
+            std::env::set_var("TCP_ONLY", value);
+            assert!(tcp_only(), "TCP_ONLY={value:?}");
+        }
+        for value in ["N", "n", "no", "Off", "0", "false", " FALSE "] {
+            std::env::set_var("TCP_ONLY", value);
+            assert!(!tcp_only(), "TCP_ONLY={value:?}");
+        }
+        std::env::remove_var("TCP_ONLY");
+        assert!(tcp_only(), "TCP_ONLY unset");
+    }
+
+    fn nets(list: &[IpNetwork]) -> Vec<String> {
+        list.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn proxies_are_trusted_by_address_or_network() {
+        assert_eq!(nets(&parse_trusted_proxies("")), ["127.0.0.0/8", "::1/128"]);
+        assert_eq!(nets(&parse_trusted_proxies("10.9.8.7")), ["10.9.8.7/32"]);
+        assert_eq!(nets(&parse_trusted_proxies(" 10.9.0.0/16 , ::1 ,")),
+                   ["10.9.0.0/16", "::1/128"]);
+        assert_eq!(nets(&parse_trusted_proxies("*")), ["0.0.0.0/0", "::/0"]);
+        // an entry that is not an address costs that entry only
+        assert_eq!(nets(&parse_trusted_proxies("10.9.8.7, whatever")), ["10.9.8.7/32"]);
+        assert!(is_trusted_proxy(&parse_trusted_proxies("10.9.0.0/16"), "10.9.1.2".parse().unwrap()));
+        assert!(!is_trusted_proxy(&parse_trusted_proxies("10.9.0.0/16"), "10.8.1.2".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_client_address_is_only_what_a_trusted_proxy_says() {
+        let loopback: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:5000".parse().unwrap();
+        let remote: SocketAddr = "203.0.113.5:5000".parse().unwrap();
+        let default = parse_trusted_proxies("");
+        let other = parse_trusted_proxies("10.9.0.0/16");
+
+        assert_eq!(websocket_client_addr(loopback, Some("198.51.100.1"), None, &default),
+                   "198.51.100.1:5000".parse().unwrap());
+        // the dual-stack listener reports an IPv4 client as ::ffff:a.b.c.d
+        assert_eq!(websocket_client_addr(mapped, Some("198.51.100.1"), None, &default),
+                   "198.51.100.1:5000".parse().unwrap());
+        // a proxy elsewhere in the network, once it is listed
+        let proxy: SocketAddr = "10.9.0.7:5000".parse().unwrap();
+        assert_eq!(websocket_client_addr(proxy, None, Some("198.51.100.2, 10.9.0.1"), &other),
+                   "198.51.100.2:5000".parse().unwrap());
+        assert_eq!(websocket_client_addr(proxy, None, Some("198.51.100.2, 10.9.0.1"), &default),
+                   proxy);
+        // nothing a client may reach on its own: an untrusted or unusable header is ignored
+        assert_eq!(websocket_client_addr(remote, Some("198.51.100.3"), None, &default), remote);
+        assert_eq!(websocket_client_addr(loopback, Some("not an address"), None, &default), loopback);
+        assert_eq!(websocket_client_addr(loopback, None, Some(""), &default), loopback);
+        assert_eq!(websocket_client_addr(loopback, None, None, &default), loopback);
     }
 
     #[test]

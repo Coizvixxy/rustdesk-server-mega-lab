@@ -85,11 +85,14 @@ impl PeerMap {
             db
         });
         log::info!("DB_URL={}", db);
-        let pm = Self {
+        Self::open(&db).await
+    }
+
+    pub(crate) async fn open(db: &str) -> ResultType<Self> {
+        Ok(Self {
             map: Default::default(),
-            db: database::Database::new(&db).await?,
-        };
-        Ok(pm)
+            db: database::Database::new(db).await?,
+        })
     }
 
     #[inline]

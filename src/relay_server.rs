@@ -19,6 +19,7 @@ use hbb_common::{
     },
     ResultType,
 };
+use ipnetwork::IpNetwork;
 use sodiumoxide::crypto::sign;
 use std::{
     collections::{HashMap, HashSet},
@@ -37,6 +38,7 @@ lazy_static::lazy_static! {
     static ref USAGE: RwLock<HashMap<String, Usage>> = Default::default();
     static ref BLACKLIST: RwLock<HashSet<String>> = Default::default();
     static ref BLOCKLIST: RwLock<HashSet<String>> = Default::default();
+    static ref STARTED: std::time::Instant = std::time::Instant::now();
 }
 
 static DOWNGRADE_THRESHOLD_100: AtomicUsize = AtomicUsize::new(66); // 0.66
@@ -96,6 +98,7 @@ pub async fn start_with_bind(
     log::info!("Listening on tcp :{}", port);
     let port2 = port + 2;
     log::info!("Listening on websocket :{}", port2);
+    let trusted = Arc::new(crate::common::trusted_proxies());
     let main_task = async move {
         loop {
             log::info!("Start");
@@ -104,6 +107,7 @@ pub async fn start_with_bind(
                 crate::common::listen_tcp(bind_addr, port2).await?,
                 crate::common::listen_console(bind_addr, port).await?,
                 &key,
+                &trusted,
             )
             .await;
         }
@@ -169,7 +173,7 @@ fn check_params() {
     )
 }
 
-async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
+async fn check_cmd(cmd: &str, limiter: Limiter, key_enforced: bool) -> String {
     use std::fmt::Write;
 
     let mut res = "".to_owned();
@@ -177,7 +181,7 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
     match fds.next() {
         Some("h") => {
             res = format!(
-                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
                 "blacklist-add(ba) <ip>",
                 "blacklist-remove(br) <ip>",
                 "blacklist(b) <ip>",
@@ -189,8 +193,39 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
                 "limit-speed(ls) [value(Mb/s)]",
                 "total-bandwidth(tb) [value(Mb/s)]",
                 "single-bandwidth(sb) [value(Mb/s)]",
-                "usage(u)"
+                "usage(u)",
+                "status(st)"
             )
+        }
+        Some("status" | "st") => {
+            let _ = writeln!(res, "edition={}", crate::common::EDITION);
+            let _ = writeln!(res, "version={}", crate::version::VERSION);
+            let _ = writeln!(res, "key_enforced={}", key_enforced as u8);
+            let _ = writeln!(res, "active_sessions={}", USAGE.read().await.len());
+            let _ = writeln!(res, "waiting_legs={}", PEERS.lock().await.len());
+            let _ = writeln!(
+                res,
+                "total_bandwidth_mbps={:.3}",
+                TOTAL_BANDWIDTH.load(Ordering::SeqCst) as f64 / 1024. / 1024.
+            );
+            let _ = writeln!(
+                res,
+                "single_bandwidth_mbps={:.3}",
+                SINGLE_BANDWIDTH.load(Ordering::SeqCst) as f64 / 1024. / 1024.
+            );
+            let _ = writeln!(
+                res,
+                "limit_speed_mbps={:.3}",
+                LIMIT_SPEED.load(Ordering::SeqCst) as f64 / 1024. / 1024.
+            );
+            let _ = writeln!(
+                res,
+                "downgrade_threshold={:.2}",
+                DOWNGRADE_THRESHOLD_100.load(Ordering::SeqCst) as f64 / 100.
+            );
+            let _ = writeln!(res, "blacklist={}", BLACKLIST.read().await.len());
+            let _ = writeln!(res, "blocklist={}", BLOCKLIST.read().await.len());
+            let _ = writeln!(res, "uptime_secs={}", STARTED.elapsed().as_secs());
         }
         Some("blacklist-add" | "ba") => {
             if let Some(ip) = fds.next() {
@@ -348,6 +383,7 @@ async fn io_loop(
     listener2: TcpListener,
     listener_console: Option<TcpListener>,
     key: &str,
+    trusted: &Arc<Vec<IpNetwork>>,
 ) {
     check_params();
     let limiter = <Limiter>::new(TOTAL_BANDWIDTH.load(Ordering::SeqCst) as _);
@@ -357,7 +393,7 @@ async fn io_loop(
                 match res {
                     Ok((stream, addr))  => {
                         stream.set_nodelay(true).ok();
-                        handle_connection(stream, addr, &limiter, key, false).await;
+                        handle_connection(stream, addr, &limiter, key, false, trusted).await;
                     }
                     Err(err) => {
                        log::error!("listener.accept failed: {}", err);
@@ -369,7 +405,7 @@ async fn io_loop(
                 match res {
                     Ok((stream, addr))  => {
                         stream.set_nodelay(true).ok();
-                        handle_connection(stream, addr, &limiter, key, true).await;
+                        handle_connection(stream, addr, &limiter, key, true, trusted).await;
                     }
                     Err(err) => {
                        log::error!("listener2.accept failed: {}", err);
@@ -381,7 +417,7 @@ async fn io_loop(
                 match res {
                     Ok((stream, addr))  => {
                         stream.set_nodelay(true).ok();
-                        handle_connection(stream, addr, &limiter, key, false).await;
+                        handle_connection(stream, addr, &limiter, key, false, trusted).await;
                     }
                     Err(err) => {
                        log::error!("console listener.accept failed: {}", err);
@@ -400,16 +436,18 @@ async fn handle_connection(
     limiter: &Limiter,
     key: &str,
     ws: bool,
+    trusted: &Arc<Vec<IpNetwork>>,
 ) {
     let ip = hbb_common::try_into_v4(addr).ip();
     if !ws && ip.is_loopback() {
+        let key_enforced = !key.is_empty();
         let limiter = limiter.clone();
         tokio::spawn(async move {
             let mut stream = stream;
             let mut buffer = [0; 1024];
             if let Ok(Ok(n)) = timeout(1000, stream.read(&mut buffer[..])).await {
                 if let Ok(data) = std::str::from_utf8(&buffer[..n]) {
-                    let res = check_cmd(data, limiter).await;
+                    let res = check_cmd(data, limiter, key_enforced).await;
                     if let Err(err) = timeout(1000, stream.write_all(res.as_bytes()))
                         .await
                         .unwrap_or_else(|elapsed| Err(elapsed.into()))
@@ -430,8 +468,9 @@ async fn handle_connection(
     }
     let key = key.to_owned();
     let limiter = limiter.clone();
+    let trusted = Arc::clone(trusted);
     tokio::spawn(async move {
-        allow_err!(make_pair(stream, addr, &key, limiter, ws).await);
+        allow_err!(make_pair(stream, addr, &key, limiter, ws, &trusted).await);
     });
 }
 
@@ -442,29 +481,23 @@ async fn make_pair(
     key: &str,
     limiter: Limiter,
     ws: bool,
+    trusted: &[IpNetwork],
 ) -> ResultType<()> {
     if ws {
         use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
         let callback = |req: &Request, response: Response| {
-            let headers = req.headers();
-            // X-Real-IP / X-Forwarded-For are trusted as-is so that the real
-            // client IP is preserved when the WebSocket port runs behind a
-            // reverse proxy (WSS). They are NOT validated: anyone who can reach
-            // this port directly can spoof an arbitrary IP, bypassing IP-based
-            // rate limiting / blocking and corrupting logged IPs. Do not expose
-            // the WebSocket port directly to untrusted networks; only the
-            // reverse proxy, which overwrites these headers, should be able to
-            // connect to it.
+            // Behind a reverse proxy (WSS) the connection comes from the proxy, and the
+            // client's address is in a header. Only a trusted proxy's word is taken for
+            // it: anyone who can reach this port directly could otherwise spoof an
+            // address, bypassing the blocklists and corrupting logged IPs.
             // https://github.com/rustdesk/rustdesk-server/issues/634
-            let real_ip = headers
-                .get("X-Real-IP")
-                .or_else(|| headers.get("X-Forwarded-For"))
-                .and_then(|header_value| header_value.to_str().ok());
-            if let Some(ip) = real_ip {
-                if let Ok(ip) = ip.parse() {
-                    addr = SocketAddr::new(ip, addr.port());
-                }
-            }
+            let header = |name: &str| req.headers().get(name).and_then(|value| value.to_str().ok());
+            addr = crate::common::websocket_client_addr(
+                addr,
+                header("X-Real-IP"),
+                header("X-Forwarded-For"),
+                trusted,
+            );
             Ok(response)
         };
         // The message bound is set in make_pair_, once the handshake is done.
@@ -750,7 +783,7 @@ mod tests {
                 .unwrap();
             let (stream, _) = listener.accept().await.unwrap();
             let addr = "[::ffff:192.0.2.57]:1".parse().unwrap();
-            handle_connection(stream, addr, &Limiter::new(1_000_000.), "", false).await;
+            handle_connection(stream, addr, &Limiter::new(1_000_000.), "", false, &Arc::default()).await;
             BLOCKLIST.write().await.remove(entry);
             let read = timeout(1_000, client.read(&mut [0; 1])).await;
             assert!(
@@ -863,7 +896,7 @@ mod message_size_tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             let (stream, addr) = listener.accept().await.unwrap();
-            allow_err!(make_pair(stream, addr, "", <Limiter>::new(f64::INFINITY), ws).await);
+            allow_err!(make_pair(stream, addr, "", <Limiter>::new(f64::INFINITY), ws, &[]).await);
         });
         addr
     }

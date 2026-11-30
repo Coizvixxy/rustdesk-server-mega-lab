@@ -14,6 +14,16 @@
 
 Self-host your own RustDesk server, it is free and open source.
 
+> [!NOTE]
+> **Mega edition.** This fork runs TCP only by default: no UDP at all, clients register and
+> keep alive over TCP or WebSocket, and every session is relayed. Clients need
+> `disable-udp=Y`. It also ships the `kenny/` dashboard with a report per day.
+> An **offline installer** (`deploy/build-offline-bundle.sh`) puts the images for amd64
+> and arm64, a dedicated Docker engine and the dashboard into one tarball for a server
+> without Internet: upload, extract, `sudo ./install.sh`.
+> See **[docs/mega.md](docs/mega.md)** (中文) and
+> [TCP only](docs/environment-variables.md#tcp-only).
+
 > [!IMPORTANT]
 > **Need more features?** [RustDesk Server Pro](https://rustdesk.com/pricing.html) might suit you better.
 >

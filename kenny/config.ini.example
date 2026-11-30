@@ -1,0 +1,48 @@
+; Settings of the kenny tools: export_logs.py and rdweb.py read this one file.
+; Copy it to config.ini (which git ignores) and change what differs on your server.
+; Every setting has a default (see rdconfig.py), so a line can simply be left out.
+
+[paths]
+; reports/, device_names.txt and the session key of the dashboard live here.
+; Empty: the directory that contains these scripts.
+base = /opt/rustdesk-docker
+
+[logs]
+; Where the hbbs/hbbr logs and service state come from: docker, files or journal.
+backend = docker
+; The docker binary, and the daemon it should talk to when it is not the default
+; socket (a dedicated engine has both of its own). For `files` and `journal`,
+; see the *_log and *_unit settings in rdconfig.py instead.
+docker = /opt/rustdesk-runtime/docker/docker
+docker_host = unix:///run/rustdesk-engine.sock
+hbbs_container = rustdesk-docker-hbbs-1
+hbbr_container = rustdesk-docker-hbbr-1
+
+[server]
+; The loopback consoles: hbbs answers on the NAT test port, hbbr on its relay port.
+; They only accept connections from the server itself, so the dashboard has to run
+; on the server, or in the same network namespace as the servers.
+hbbs_console = 127.0.0.1:21115
+hbbr_console = 127.0.0.1:21117
+; TCP ports the overview expects to be listening, and the one that must not be
+; listening on UDP in TCP only mode.
+ports = 21115, 21116, 21117, 21118, 21119
+rendezvous_port = 21116
+; Shown in the page: the address the clients use.
+public_host =
+
+[web]
+; Without a password the dashboard refuses anything but the loopback address.
+; `python3 rdweb.py --hash-password` turns the password into the hash to put here.
+host = 127.0.0.1
+port = 21120
+password =
+; Set to true when the page is reached through https (a reverse proxy).
+https = false
+; Seconds between two refreshes of the page, and connections per page.
+refresh = 5
+page_limit = 20
+
+[export]
+; Daily report folders older than this many days are deleted; 0 keeps them all.
+keep_days = 0

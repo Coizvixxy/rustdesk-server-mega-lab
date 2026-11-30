@@ -1,0 +1,91 @@
+# RustDesk Mega: the TCP only server, the kenny dashboard, and the https front for the
+# browser client.
+#
+#   cp .env.example .env           # RELAY and DOMAIN
+#   cp kenny-config.ini kenny/config.ini   # after: mkdir -p kenny web/root
+#   ./build-image.sh               # the server image this compose runs
+#   docker compose up -d
+#
+# Published: 21115-21117 for the clients, 80/443 for the browser client, 21120 for the
+# dashboard (from the host only, until a password is set in kenny/config.ini).
+# 21118 and 21119 are not published: hbbs and hbbr trust X-Real-IP on them, so only the
+# "web" container may reach them.
+
+services:
+  server:
+    image: rustdesk-server-mega:${TAG:-1.1.17}
+    container_name: rustdesk-mega
+    environment:
+      # The relay address hbbs hands out to the clients.
+      - RELAY=${RELAY:?set RELAY in .env, e.g. rd.example.com:21117}
+      # TCP only is the default; spelled out because clients then need disable-udp=Y.
+      - TCP_ONLY=Y
+      # A key is required, on both servers.
+      - ENCRYPTED_ONLY=1
+    ports:
+      - "21115:21115"
+      - "21116:21116"
+      - "21117:21117"
+      # The dashboard listens here (kenny shares this container's network). Open it to
+      # the network by adding a password in kenny/config.ini and using "21120:21120".
+      - "127.0.0.1:21120:21120"
+    volumes:
+      - ./data:/data
+    networks: [rustdesk]
+    restart: unless-stopped
+
+  kenny:
+    build:
+      context: ..
+      dockerfile: deploy/kenny.Dockerfile
+    # Same network as the servers: their consoles only answer on the loopback address,
+    # and the overview reads the listeners of that network namespace.
+    network_mode: service:server
+    depends_on: [server]
+    environment:
+      # It binds 0.0.0.0 inside the shared network; who gets in is decided by the
+      # "127.0.0.1:21120:21120" published above, and by a password in kenny/config.ini.
+      - RDWEB_BIND_ANY=1
+    volumes:
+      - ./kenny:/data # config.ini, reports/, device_names.txt
+      # `docker logs` of the server container is where the logs come from.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    restart: unless-stopped
+
+  export:
+    build:
+      context: ..
+      dockerfile: deploy/kenny.Dockerfile
+    network_mode: service:server
+    depends_on: [server]
+    volumes:
+      - ./kenny:/data
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    # The report of a day is written by the first run after midnight; running hourly
+    # costs nothing (later runs only merge the logs). The host's cron or systemd timer
+    # (kenny/systemd/) can do this instead.
+    command: ["sh", "-c", "while python3 export_logs.py; do sleep 3600; done"]
+    restart: unless-stopped
+
+  web:
+    image: caddy:2
+    environment:
+      - DOMAIN=${DOMAIN:?set DOMAIN in .env, the name the browser client is reached by}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./web/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./web/root:/srv/web:ro # the browser client's files
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on: [server]
+    networks: [rustdesk]
+    restart: unless-stopped
+
+networks:
+  rustdesk:
+
+volumes:
+  caddy_data:
+  caddy_config:

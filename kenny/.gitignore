@@ -1,0 +1,7 @@
+# deployment settings and data, none of which belong in the repository
+config.ini
+reports/
+device_names.txt
+.rdweb_secret_key
+.export.lock
+__pycache__/
