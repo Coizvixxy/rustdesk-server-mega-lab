@@ -68,7 +68,8 @@ fi
 
 [ "$(uname -s)" = Linux ] || die "this installs on Linux"
 [ -d /run/systemd/system ] || die "systemd is needed (the engine, the dashboard and the report run as systemd units)"
-case "$(uname -m)" in
+# ARCH can be set to force a bundle architecture (amd64 or arm64) instead of the machine's.
+case "${ARCH:-$(uname -m)}" in
 x86_64 | amd64) ARCH=amd64 ;;
 aarch64 | arm64) ARCH=arm64 ;;
 *) die "unsupported machine: $(uname -m) (x86_64 or aarch64)" ;;

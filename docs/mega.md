@@ -121,6 +121,8 @@ ss -lun | grep 21116                        # 没有输出：UDP 没有在监听
 
 离线安装包：`install.sh` 在带 systemd 的 Linux 容器里从零安装、就地升级、解除安装、带参数重装都
 实际跑过，专用引擎的 overlay2 与 vfs 两种存储路径都走过，装好后对实例做了同样的端到端检查。
+amd64 版的安装包也在 x86 容器里走过（引擎由脚本安装、因该模拟环境里 systemd 无法派生进程而手动
+启动，其后的载入镜像、compose 启动、检查都由脚本完成），装好后同样通过了端到端检查。
 在真实服务器上（非容器）的 systemd 行为，例如开机自启，还没有验证。
 
 未验证：`deploy/build-image.sh` 与 `deploy/docker-compose.yml` 整套（本机无法拉取 Docker Hub 镜像）。
